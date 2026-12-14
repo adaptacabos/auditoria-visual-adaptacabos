@@ -195,11 +195,26 @@
           </label>
         </div>
 
-        <!-- VISOR DA CAMERA -->
+        <!-- VISOR DA CAMERA (MOTOR QUAGGA2 1D PARA IPHONE) -->
         <div class="camera-box">
-          <div id="collectorReader"></div>
+          <div class="scanner-viewport">
+            <div id="collectorReader"></div>
+            <div class="scan-overlay" aria-hidden="true">
+              <div class="scan-frame">
+                <div class="scan-laser"></div>
+              </div>
+              <span class="scan-tip">Alinhe as barras na horizontal (~15 cm)</span>
+            </div>
+          </div>
           <div class="camera-controls">
-            <button type="button" class="btn-primary btn-sm" id="btnToggleCamera">⏸ Pausar câmera</button>
+            <div class="cam-ctrl-left">
+              <button type="button" class="btn-primary btn-sm" id="btnToggleCamera">⏸ Pausar</button>
+              <button type="button" class="btn-secondary btn-sm" id="btnSwitchLens" hidden title="Trocar lente traseira do iPhone">🔄 Lente</button>
+              <label class="btn-secondary btn-sm btn-photo-scan" title="Usar câmera nativa em alta resolução para etiquetas difíceis">
+                📸 Foto
+                <input type="file" id="inputPhotoBarcode" accept="image/*" capture="environment" hidden />
+              </label>
+            </div>
             <span class="camera-status" id="cameraStatus">Iniciando câmera...</span>
           </div>
         </div>
@@ -326,7 +341,7 @@
 
   <!-- SCRIPTS -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/@ericblade/quagga2@1.8.4/dist/quagga.min.js" defer></script>
   <script src="config.js"></script>
   <script src="app.js"></script>
 </body>

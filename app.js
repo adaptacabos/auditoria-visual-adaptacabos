@@ -35,8 +35,7 @@
     sortBy: "FORN_NOME"
   };
 
-  // Estado do Coletor de Dados
-  let collectorScanner = null;
+  // Estado do Coletor de Dados (Motor Quagga2 1D para iPhone)
   let cameraRunning = false;
   let cameraPaused = false;
   let torchOn = false;
@@ -44,6 +43,10 @@
   let audioCtx = null;
   let lastScanCode = "";
   let lastScanAt = 0;
+  let backCameras = [];
+  let currentLensIdx = 0;
+  let quaggaHandlerBound = false;
+  let candidateBuffer = []; // consenso de frames consecutivos anti-falso-positivo
   let collectorHistory = [];
   let collectorMissing = [];
   let collectorActiveTab = "HIST"; // "HIST" | "MISS"
@@ -97,6 +100,8 @@
     chkAutoConfirm: $("chkAutoConfirm"),
     autoConfirmDesc: $("autoConfirmDesc"),
     btnToggleCamera: $("btnToggleCamera"),
+    btnSwitchLens: $("btnSwitchLens"),
+    inputPhotoBarcode: $("inputPhotoBarcode"),
     cameraStatus: $("cameraStatus"),
     manualScanForm: $("manualScanForm"),
     manualScanInput: $("manualScanInput"),
@@ -902,6 +907,95 @@
     }
   }
 
+  function isValidGtinChecksum(code) {
+    const d = String(code || "").replace(/\D/g, "");
+    if (![8, 12, 13, 14].includes(d.length)) return true; // Code128/outros
+    const digits = d.split("").map(Number);
+    const check = digits.pop();
+    let sum = 0;
+    const rev = digits.reverse();
+    for (let i = 0; i < rev.length; i++) {
+      sum += rev[i] * (i % 2 === 0 ? 3 : 1);
+    }
+    const calc = (10 - (sum % 10)) % 10;
+    return calc === check;
+  }
+
+  function flashScanFrame(kind = "ok") {
+    const frame = document.querySelector(".scan-frame");
+    if (!frame) return;
+    frame.classList.remove("flash-ok", "flash-err");
+    frame.classList.add(kind === "ok" ? "flash-ok" : "flash-err");
+    setTimeout(() => frame.classList.remove("flash-ok", "flash-err"), 420);
+  }
+
+  function getQuaggaMeanError(result) {
+    const codes = result?.codeResult?.decodedCodes || [];
+    const errs = codes.map((c) => c.error).filter((e) => typeof e === "number" && !Number.isNaN(e));
+    if (errs.length === 0) return 0.5;
+    return errs.reduce((a, b) => a + b, 0) / errs.length;
+  }
+
+  async function refreshBackCamerasList() {
+    try {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const vids = devices.filter((d) => d.kind === "videoinput");
+      const rears = vids.filter((d) => /back|rear|traseira|environment|wide|tele|ultra/i.test(d.label || ""));
+      backCameras = rears.length > 0 ? rears : vids;
+      // Prioriza a lente traseira principal (evita ultra-wide como primeira escolha se houver label)
+      if (backCameras.length > 1) {
+        const activeTrack = window.Quagga?.CameraAccess?.getActiveTrack?.();
+        const activeId = activeTrack?.getSettings?.()?.deviceId;
+        const foundIdx = backCameras.findIndex((c) => c.deviceId === activeId);
+        if (foundIdx >= 0) currentLensIdx = foundIdx;
+        el.btnSwitchLens.hidden = false;
+      } else {
+        el.btnSwitchLens.hidden = true;
+      }
+    } catch (_) {
+      el.btnSwitchLens.hidden = true;
+    }
+  }
+
+  function onQuaggaDetected(result) {
+    if (cameraPaused || !cameraRunning) return;
+    const raw = result?.codeResult?.code;
+    if (!raw) return;
+
+    const code = String(raw).trim();
+    if (code.length < 6) return;
+
+    // 1. Validar digito verificador EAN-13 / UPC-A / EAN-8 / ITF-14
+    if (!isValidGtinChecksum(code)) return;
+
+    // 2. Descartar leituras muito ruidosas
+    const meanErr = getQuaggaMeanError(result);
+    if (meanErr > 0.24) return;
+
+    // 3. Consenso inteligente:
+    //    - Se o codigo JA EXISTE nos 1.587 ativos e o erro e baixo: dispara na 1a ou 2a leitura (super rapido!)
+    //    - Se NAO existe nos ativos: exige 3 leituras identicas em 1.4s (evita falso "nao encontrado" por reflexo)
+    const now = Date.now();
+    candidateBuffer = candidateBuffer.filter((c) => (now - c.t) < 1400);
+    candidateBuffer.push({ code, t: now, err: meanErr });
+
+    const hits = candidateBuffer.filter((c) => c.code === code).length;
+    const knownItem = findItemByScannedCode(code);
+
+    if (knownItem) {
+      if (hits >= 2 || meanErr <= 0.14) {
+        candidateBuffer = [];
+        handleScannedCode(code, "CAMERA");
+      }
+    } else {
+      if (hits >= 3 && meanErr <= 0.16) {
+        candidateBuffer = [];
+        handleScannedCode(code, "CAMERA");
+      }
+    }
+  }
+
   async function openCollector() {
     unlockAudio();
     el.modalCollector.hidden = false;
@@ -909,55 +1003,95 @@
     await startCollectorCamera();
   }
 
-  async function startCollectorCamera() {
-    if (typeof window.Html5Qrcode === "undefined") {
-      el.cameraStatus.textContent = "Biblioteca carregando... use o campo manual ou tente em 2s.";
+  async function startCollectorCamera(preferredDeviceId = null) {
+    if (typeof window.Quagga === "undefined") {
+      el.cameraStatus.textContent = "Motor 1D carregando... aguarde 2s ou use 📸 Foto / campo manual.";
       return;
     }
-    if (cameraRunning) return;
+    if (cameraRunning) {
+      await stopCollectorCamera();
+    }
 
-    el.cameraStatus.textContent = "Abrindo câmera traseira...";
-    el.btnToggleCamera.textContent = "⏸ Pausar câmera";
+    el.cameraStatus.textContent = "Abrindo câmera traseira (1D EAN)...";
+    el.btnToggleCamera.textContent = "⏸ Pausar";
     cameraPaused = false;
+    candidateBuffer = [];
+
+    const constraints = {
+      width: { ideal: 1280 },
+      height: { ideal: 720 }
+    };
+    if (preferredDeviceId) {
+      constraints.deviceId = { exact: preferredDeviceId };
+    } else {
+      constraints.facingMode = "environment";
+    }
+
+    const config = {
+      inputStream: {
+        name: "Live",
+        type: "LiveStream",
+        target: document.getElementById("collectorReader"),
+        constraints,
+        area: {
+          top: "18%",
+          right: "6%",
+          left: "6%",
+          bottom: "18%"
+        }
+      },
+      locator: {
+        patchSize: "medium",
+        halfSample: true
+      },
+      numOfWorkers: 0, // 0 = mais estavel no iOS Safari (evita crash de WebWorker no WebKit)
+      frequency: 12,
+      decoder: {
+        readers: [
+          "ean_reader",
+          "upc_reader",
+          "ean_8_reader",
+          "code_128_reader",
+          "i2of5_reader"
+        ],
+        multiple: false
+      },
+      locate: true
+    };
 
     try {
-      const F = window.Html5QrcodeSupportedFormats;
-      const formatsToSupport = F ? [
-        F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E,
-        F.ITF, F.CODE_128, F.CODE_39, F.QR_CODE
-      ].filter((v) => v !== undefined) : undefined;
-
-      collectorScanner = new window.Html5Qrcode("collectorReader", {
-        formatsToSupport,
-        experimentalFeatures: { useBarCodeDetectorIfSupported: true },
-        verbose: false
+      await new Promise((resolve, reject) => {
+        window.Quagga.init(config, (err) => {
+          if (err) reject(err);
+          else resolve();
+        });
       });
 
-      await collectorScanner.start(
-        { facingMode: "environment" },
-        {
-          fps: 10,
-          qrbox: (vw, vh) => ({
-            width: Math.min(Math.floor(vw * 0.88), 340),
-            height: Math.min(Math.floor(vh * 0.42), 140)
-          }),
-          videoConstraints: {
-            facingMode: { ideal: "environment" },
-            width: { ideal: 1280 },
-            height: { ideal: 720 }
-          }
-        },
-        (decodedText) => handleScannedCode(decodedText, "CAMERA"),
-        () => {}
-      );
+      // Garantir atributos obrigatorios do Safari iOS no elemento <video>
+      const vid = document.querySelector("#collectorReader video");
+      if (vid) {
+        vid.setAttribute("playsinline", "true");
+        vid.setAttribute("webkit-playsinline", "true");
+        vid.setAttribute("muted", "true");
+        vid.muted = true;
+      }
 
+      if (quaggaHandlerBound) {
+        window.Quagga.offDetected(onQuaggaDetected);
+      }
+      window.Quagga.onDetected(onQuaggaDetected);
+      quaggaHandlerBound = true;
+
+      window.Quagga.start();
       cameraRunning = true;
-      el.cameraStatus.textContent = "Pronto! Aponte para o código de barras.";
+      el.cameraStatus.textContent = "Pronto! Alinhe o EAN-13 na linha vermelha.";
 
-      // Detecta se o celular suporta lanterna/flash
+      // Verificar suporte a lanterna e multiplas lentes no iPhone
+      await refreshBackCamerasList();
       try {
-        const caps = collectorScanner.getRunningTrackCameraCapabilities?.();
-        if (caps && caps.torchFeature && caps.torchFeature().isSupported()) {
+        const track = window.Quagga.CameraAccess?.getActiveTrack?.();
+        const caps = track?.getCapabilities?.();
+        if (caps && caps.torch) {
           el.btnCollectorTorch.hidden = false;
         } else {
           el.btnCollectorTorch.hidden = true;
@@ -968,8 +1102,8 @@
     } catch (err) {
       console.error(err);
       cameraRunning = false;
-      el.cameraStatus.textContent = "Câmera indisponível (verifique HTTPS/permissão). Use o campo abaixo.";
-      el.btnToggleCamera.textContent = "▶ Iniciar câmera";
+      el.cameraStatus.textContent = "Câmera indisponível. Use 📸 Foto ou digite o código abaixo.";
+      el.btnToggleCamera.textContent = "▶ Iniciar";
     }
   }
 
@@ -977,13 +1111,20 @@
     torchOn = false;
     el.btnCollectorTorch.classList.remove("on");
     el.btnCollectorTorch.hidden = true;
-    if (collectorScanner && cameraRunning) {
+    candidateBuffer = [];
+    if (typeof window.Quagga !== "undefined") {
       try {
-        await collectorScanner.stop();
-        collectorScanner.clear();
+        if (quaggaHandlerBound) {
+          window.Quagga.offDetected(onQuaggaDetected);
+          quaggaHandlerBound = false;
+        }
+        if (cameraRunning) {
+          await window.Quagga.stop();
+        }
       } catch (_) {}
     }
-    collectorScanner = null;
+    const readerEl = document.getElementById("collectorReader");
+    if (readerEl) readerEl.innerHTML = "";
     cameraRunning = false;
     cameraPaused = false;
   }
@@ -991,22 +1132,30 @@
   async function closeCollector() {
     await stopCollectorCamera();
     el.modalCollector.hidden = true;
-    // Atualiza a grade principal para refletir tudo que foi bipado
     applyFiltersAndRender(true);
   }
 
+  async function switchBackLens() {
+    if (backCameras.length < 2) return;
+    currentLensIdx = (currentLensIdx + 1) % backCameras.length;
+    const nextCam = backCameras[currentLensIdx];
+    showToast(`Trocando lente (${currentLensIdx + 1}/${backCameras.length})...`, 1600);
+    await startCollectorCamera(nextCam.deviceId);
+  }
+
   async function toggleTorch() {
-    if (!collectorScanner || !cameraRunning) return;
+    if (!cameraRunning || typeof window.Quagga === "undefined") return;
     try {
-      const caps = collectorScanner.getRunningTrackCameraCapabilities?.();
-      if (caps && caps.torchFeature && caps.torchFeature().isSupported()) {
+      const track = window.Quagga.CameraAccess?.getActiveTrack?.();
+      if (track && track.applyConstraints) {
         torchOn = !torchOn;
-        await caps.torchFeature().apply(torchOn);
+        await track.applyConstraints({ advanced: [{ torch: torchOn }] });
         el.btnCollectorTorch.classList.toggle("on", torchOn);
         showToast(torchOn ? "Lanterna ligada" : "Lanterna desligada", 1400);
       }
     } catch (_) {
-      showToast("Lanterna não suportada neste aparelho.");
+      torchOn = false;
+      showToast("Lanterna não liberada pelo Safari neste aparelho.");
     }
   }
 
@@ -1015,17 +1164,61 @@
       await startCollectorCamera();
       return;
     }
+    const vid = document.querySelector("#collectorReader video");
     if (!cameraPaused) {
-      try { collectorScanner.pause(true); } catch (_) {}
       cameraPaused = true;
-      el.btnToggleCamera.textContent = "▶ Retomar câmera";
+      try { vid?.pause(); } catch (_) {}
+      el.btnToggleCamera.textContent = "▶ Retomar";
       el.cameraStatus.textContent = "Câmera pausada.";
     } else {
-      try { collectorScanner.resume(); } catch (_) {}
       cameraPaused = false;
-      el.btnToggleCamera.textContent = "⏸ Pausar câmera";
-      el.cameraStatus.textContent = "Pronto! Aponte para o código de barras.";
+      candidateBuffer = [];
+      try { await vid?.play(); } catch (_) {}
+      el.btnToggleCamera.textContent = "⏸ Pausar";
+      el.cameraStatus.textContent = "Pronto! Alinhe o EAN-13 na linha vermelha.";
     }
+  }
+
+  // Fallback infalivel para iPhone: ler codigo de barras via foto nativa em alta resolucao
+  function handlePhotoBarcodeUpload(file) {
+    if (!file || typeof window.Quagga === "undefined") return;
+    unlockAudio();
+    el.cameraStatus.textContent = "Analisando foto do código de barras...";
+    const imgUrl = URL.createObjectURL(file);
+
+    const tryDecode = (patchSize) => new Promise((resolve) => {
+      window.Quagga.decodeSingle({
+        src: imgUrl,
+        numOfWorkers: 0,
+        inputStream: { size: 1280 },
+        locator: { patchSize, halfSample: false },
+        decoder: {
+          readers: ["ean_reader", "upc_reader", "ean_8_reader", "code_128_reader", "i2of5_reader"]
+        },
+        locate: true
+      }, (res) => resolve(res?.codeResult?.code || null));
+    });
+
+    (async () => {
+      try {
+        let code = await tryDecode("medium");
+        if (!code) code = await tryDecode("large");
+        if (!code) code = await tryDecode("small");
+        URL.revokeObjectURL(imgUrl);
+
+        if (code && isValidGtinChecksum(code)) {
+          el.cameraStatus.textContent = `Foto lida: ${code}`;
+          handleScannedCode(code, "PHOTO");
+        } else {
+          playBeep("err");
+          el.cameraStatus.textContent = "Não consegui ler a foto. Tente mais perto e bem iluminado.";
+          showToast("Código não reconhecido na foto — tente aproximar com boa luz.", 3200);
+        }
+      } catch (e) {
+        URL.revokeObjectURL(imgUrl);
+        showToast("Erro ao processar foto.", 2800);
+      }
+    })();
   }
 
   async function handleScannedCode(rawCode, source = "CAMERA") {
@@ -1044,6 +1237,7 @@
 
     if (!item) {
       playBeep("err");
+      flashScanFrame("err");
       collectorMissing.unshift({ code, time: nowTimeStr(), date: todayStamp() });
       saveMissingToStorage();
       updateCollectorUIStats();
@@ -1081,8 +1275,8 @@
     const prevStatus = item.status_auditoria;
 
     if (autoMode) {
-      // Bipe Rapido: marca TEM_ESTOQUE imediatamente no Supabase!
       playBeep("ok");
+      flashScanFrame("ok");
       try {
         await persistItemPatch(item, { status_auditoria: "TEM_ESTOQUE" });
         collectorHistory.unshift({
@@ -1098,12 +1292,12 @@
         showToast(`Erro ao gravar ${item.sku}: ${err.message}`, 4000);
       }
     } else {
-      // Modo Conferencia: pausa a camera e mostra card completo para decisao manual
       playBeep("warn");
+      flashScanFrame("ok");
       if (cameraRunning && !cameraPaused) {
-        try { collectorScanner.pause(true); } catch (_) {}
         cameraPaused = true;
-        el.btnToggleCamera.textContent = "▶ Retomar câmera";
+        try { document.querySelector("#collectorReader video")?.pause(); } catch (_) {}
+        el.btnToggleCamera.textContent = "▶ Retomar";
         el.cameraStatus.textContent = "Pausado — confirme o produto abaixo.";
       }
       renderCollectorProductCard(item, "CONFERENCIA", prevStatus);
@@ -1178,10 +1372,11 @@
           updateCollectorUIStats();
           showToast(`${item.sku} → ${statusLabel(st)}`);
           if (cameraRunning && cameraPaused) {
-            try { collectorScanner.resume(); } catch (_) {}
             cameraPaused = false;
-            el.btnToggleCamera.textContent = "⏸ Pausar câmera";
-            el.cameraStatus.textContent = "Pronto! Aponte para o próximo código.";
+            candidateBuffer = [];
+            try { await document.querySelector("#collectorReader video")?.play(); } catch (_) {}
+            el.btnToggleCamera.textContent = "⏸ Pausar";
+            el.cameraStatus.textContent = "Pronto! Alinhe o próximo EAN-13.";
           }
           renderCollectorProductCard(item, st === "TEM_ESTOQUE" ? "AUTO_OK" : "CONFERENCIA", st);
         } catch (e) {
@@ -1394,6 +1589,12 @@
     el.btnScanner.addEventListener("click", openCollector);
     el.btnCloseCollector.addEventListener("click", closeCollector);
     el.btnToggleCamera.addEventListener("click", toggleCameraPause);
+    el.btnSwitchLens.addEventListener("click", switchBackLens);
+    el.inputPhotoBarcode.addEventListener("change", (e) => {
+      const f = e.target.files?.[0];
+      if (f) handlePhotoBarcodeUpload(f);
+      e.target.value = "";
+    });
     el.btnCollectorTorch.addEventListener("click", toggleTorch);
     el.btnCollectorSound.addEventListener("click", () => {
       soundEnabled = !soundEnabled;
