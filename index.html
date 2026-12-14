@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+  <title>Adaptacabos | Auditoria Visual &amp; Coletor de Estoque</title>
+  <meta name="theme-color" content="#0f2942" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Auditoria AC" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- TOPBAR -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-badge">AC</div>
+        <div>
+          <h1>Auditoria &amp; Coletor</h1>
+          <span class="brand-sub" id="syncStatus">Conectando...</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="btn-icon btn-collector" id="btnOpenCollector" title="Abrir Modo Coletor de Código de Barras">
+          <span>📡</span>
+          <span class="hide-xs">Coletor</span>
+        </button>
+        <button class="btn-icon" id="btnModeToggle" title="Alternar Grade / Modo Foco (1 por vez)">
+          <span id="modeIcon">🎯</span>
+          <span class="hide-sm" id="modeLabel">Foco</span>
+        </button>
+        <button class="btn-icon btn-export" id="btnOpenExport" title="Exportar SQL Cplus4 e CSV Bling (Etapa 7)">
+          <span>📦</span>
+          <span class="hide-sm">Exportar</span>
+        </button>
+        <button class="btn-icon" id="btnRefresh" title="Recarregar do Supabase">🔄</button>
+        <button class="btn-icon" id="btnOpenConfig" title="Configurar Supabase">⚙️</button>
+      </div>
+    </div>
+
+    <!-- BARRA DE PROGRESSO -->
+    <div class="progress-wrap">
+      <div class="progress-meta">
+        <span id="progressText">0 de 0 auditados (0%)</span>
+        <span id="filteredCount">Exibindo 0 itens</span>
+      </div>
+      <div class="progress-bar">
+        <div class="progress-seg seg-ok" id="barOk" style="width:0%"></div>
+        <div class="progress-seg seg-inativar" id="barInativar" style="width:0%"></div>
+        <div class="progress-seg seg-revisar" id="barRevisar" style="width:0%"></div>
+      </div>
+    </div>
+  </header>
+
+  <!-- CONTADORES CLICAVEIS -->
+  <section class="stats-bar" aria-label="Filtros rápidos por status">
+    <button class="stat-pill active" data-status="TODOS">
+      <span class="stat-label">Todos</span>
+      <strong id="cntTodos">0</strong>
+    </button>
+    <button class="stat-pill pill-pendente" data-status="PENDENTE">
+      <span class="stat-label">Pendentes</span>
+      <strong id="cntPendente">0</strong>
+    </button>
+    <button class="stat-pill pill-ok" data-status="TEM_ESTOQUE">
+      <span class="stat-label">Tem Estoque</span>
+      <strong id="cntTemEstoque">0</strong>
+    </button>
+    <button class="stat-pill pill-inativar" data-status="INATIVAR">
+      <span class="stat-label">Inativar</span>
+      <strong id="cntInativar">0</strong>
+    </button>
+    <button class="stat-pill pill-revisar" data-status="REVISAR">
+      <span class="stat-label">Revisar</span>
+      <strong id="cntRevisar">0</strong>
+    </button>
+  </section>
+
+  <!-- BUSCA E FILTROS -->
+  <section class="controls">
+    <div class="search-row">
+      <div class="search-box">
+        <span class="search-icon">🔍</span>
+        <input
+          type="search"
+          id="searchInput"
+          placeholder="Buscar ou bipar EAN, SKU, Nome, CODPROD..."
+          autocomplete="off"
+          enterkeyhint="search"
+        />
+        <button class="btn-clear" id="btnClearSearch" title="Limpar busca" hidden>✕</button>
+      </div>
+      <button class="btn-camera" id="btnScanner" title="Abrir Coletor de Código de Barras pela câmera">
+        📷 <span class="hide-sm">Bipar EAN</span>
+      </button>
+      <button class="btn-filters-toggle" id="btnToggleFilters" aria-expanded="false">
+        🎛️ <span class="hide-sm">Filtros</span> <span class="badge-dot" id="activeFilterCount" hidden>0</span>
+      </button>
+    </div>
+
+    <div class="filters-panel" id="filtersPanel">
+      <div class="filter-group">
+        <label for="filterFornecedor">Fornecedor</label>
+        <select id="filterFornecedor">
+          <option value="">Todos os fornecedores</option>
+        </select>
+      </div>
+      <div class="filter-group">
+        <label for="filterFabricante">Fabricante / Marca</label>
+        <select id="filterFabricante">
+          <option value="">Todos os fabricantes</option>
+        </select>
+      </div>
+      <div class="filter-group">
+        <label for="filterFoto">Imagem</label>
+        <select id="filterFoto">
+          <option value="">Todas</option>
+          <option value="COM_FOTO">Com foto</option>
+          <option value="SEM_FOTO">Sem foto (crachá)</option>
+        </select>
+      </div>
+      <div class="filter-group">
+        <label for="filterEstoque">Estoque ERP</label>
+        <select id="filterEstoque">
+          <option value="">Todos</option>
+          <option value="COM_ESTOQUE">Estoque &gt; 0</option>
+          <option value="SEM_ESTOQUE">Estoque = 0</option>
+        </select>
+      </div>
+      <div class="filter-group">
+        <label for="sortBy">Ordenar por</label>
+        <select id="sortBy">
+          <option value="FORN_NOME">Fornecedor → Nome</option>
+          <option value="NOME_ASC">Nome (A → Z)</option>
+          <option value="EST_ASC">Menor estoque primeiro</option>
+          <option value="EST_DESC">Maior estoque primeiro</option>
+          <option value="PRECO_DESC">Maior preço primeiro</option>
+          <option value="RECENTE">Auditados recentemente</option>
+        </select>
+      </div>
+      <div class="filter-actions">
+        <button class="btn-secondary" id="btnResetFilters">Limpar filtros</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- AREA PRINCIPAL -->
+  <main class="main-container">
+    <div class="state-box" id="stateBox">
+      <div class="spinner"></div>
+      <p id="stateMessage">Carregando catálogo do Supabase...</p>
+    </div>
+
+    <!-- MODO GRADE -->
+    <div class="cards-grid" id="cardsGrid" hidden></div>
+
+    <!-- CARREGAR MAIS -->
+    <div class="load-more-wrap" id="loadMoreWrap" hidden>
+      <button class="btn-secondary btn-lg" id="btnLoadMore">Carregar mais itens</button>
+    </div>
+
+    <!-- MODO FOCO (1 POR VEZ) -->
+    <div class="focus-wrap" id="focusWrap" hidden></div>
+  </main>
+
+  <!-- =======================================================================
+       MODAL: MODO COLETOR DE DADOS (SCANNER CONTINUO DE PRATELEIRA)
+       ======================================================================= -->
+  <div class="modal-backdrop modal-fullscreen-mobile" id="modalCollector" hidden>
+    <div class="modal-card modal-collector-card">
+      <div class="modal-header collector-header">
+        <div>
+          <h2>📡 Coletor de Estoque Físico</h2>
+          <span class="collector-sub" id="collectorSessionStats">Sessão: 0 bipados • 0 não encontrados</span>
+        </div>
+        <div class="collector-head-btns">
+          <button type="button" class="btn-mini" id="btnCollectorSound" title="Ativar/desativar som de bipe">🔊</button>
+          <button type="button" class="btn-mini" id="btnCollectorTorch" title="Ligar/desligar lanterna" hidden>🔦</button>
+          <button type="button" class="modal-close" id="btnCloseCollector" aria-label="Fechar coletor">✕</button>
+        </div>
+      </div>
+
+      <div class="modal-body collector-body">
+        <!-- SELETOR DE MODO DO BIPE -->
+        <div class="collector-mode-row">
+          <label class="mode-switch">
+            <input type="checkbox" id="chkAutoConfirm" checked />
+            <span class="switch-slider"></span>
+            <span class="switch-text">
+              <strong>Bipe Automático (TEM ESTOQUE)</strong>
+              <small id="autoConfirmDesc">Ao bipar na prateleira, marca ✅ TEM ESTOQUE na hora e já libera o próximo item.</small>
+            </span>
+          </label>
+        </div>
+
+        <!-- VISOR DA CAMERA -->
+        <div class="camera-box">
+          <div id="collectorReader"></div>
+          <div class="camera-controls">
+            <button type="button" class="btn-primary btn-sm" id="btnToggleCamera">⏸ Pausar câmera</button>
+            <span class="camera-status" id="cameraStatus">Iniciando câmera...</span>
+          </div>
+        </div>
+
+        <!-- ENTRADA MANUAL / LEITOR BLUETOOTH OU USB -->
+        <form class="manual-scan-row" id="manualScanForm">
+          <input
+            type="text"
+            id="manualScanInput"
+            placeholder="Ou digite/bipe com leitor USB/BT (EAN, SKU, C+) e dê Enter..."
+            autocomplete="off"
+          />
+          <button type="submit" class="btn-primary btn-sm">Bipar</button>
+        </form>
+
+        <!-- RESULTADO DO ULTIMO BIPE -->
+        <div id="collectorResult" class="collector-result" hidden></div>
+
+        <!-- HISTORICO DA SESSAO + NAO ENCONTRADOS -->
+        <div class="collector-logs-wrap">
+          <div class="collector-logs-head">
+            <div class="collector-tabs">
+              <button type="button" class="ctab active" id="tabHistOk" data-ctab="HIST">Últimos bipados (<span id="cntHist">0</span>)</button>
+              <button type="button" class="ctab" id="tabHistMiss" data-ctab="MISS">Não encontrados (<span id="cntMiss">0</span>)</button>
+            </div>
+            <button type="button" class="btn-secondary btn-xs" id="btnExportMissing" hidden>Baixar CSV não encontrados</button>
+          </div>
+          <ul class="collector-log-list" id="collectorLogList"></ul>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ZOOM DE IMAGEM -->
+  <div class="modal-backdrop" id="modalZoom" hidden>
+    <div class="modal-zoom-content">
+      <button class="modal-close" id="btnCloseZoom" aria-label="Fechar">✕</button>
+      <img id="zoomImg" src="" alt="Imagem ampliada do produto" />
+      <p id="zoomCaption"></p>
+    </div>
+  </div>
+
+  <!-- MODAL: CONFIGURACAO SUPABASE -->
+  <div class="modal-backdrop" id="modalConfig" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>⚙️ Conexão com Supabase</h2>
+        <button class="modal-close" id="btnCloseConfig" aria-label="Fechar">✕</button>
+      </div>
+      <form id="configForm" class="modal-body">
+        <p class="hint-text">
+          Cole a <strong>Project URL</strong> e a chave pública <strong>anon / publishable</strong> do projeto
+          <code>adaptacabos-auditoria</code>. Os dados ficam salvos apenas neste navegador.
+        </p>
+        <div class="form-field">
+          <label for="cfgUrl">Project URL</label>
+          <input type="url" id="cfgUrl" placeholder="https://seuprojeto.supabase.co" required />
+        </div>
+        <div class="form-field">
+          <label for="cfgKey">Anon / Publishable Key (nunca use service_role!)</label>
+          <textarea id="cfgKey" rows="3" placeholder="eyJhbGciOi... ou sb_publishable_..." required></textarea>
+        </div>
+        <div class="form-field">
+          <label for="cfgTable">Tabela</label>
+          <input type="text" id="cfgTable" value="auditoria_catalogo" required />
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" id="btnClearLocalCfg">Limpar salvo</button>
+          <button type="submit" class="btn-primary">Salvar e Conectar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: EXPORTACAO ETAPA 7 -->
+  <div class="modal-backdrop" id="modalExport" hidden>
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2>📦 Exportar Lotes de Inativação (Etapa 7)</h2>
+        <button class="modal-close" id="btnCloseExport" aria-label="Fechar">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="export-summary" id="exportSummary"></div>
+
+        <div class="export-options">
+          <div class="export-item">
+            <div>
+              <h3>1. SQL de Inativação — Cplus4 (Firebird / DBeaver)</h3>
+              <p>Gera script seguro com <code>SELECT</code> de conferência + <code>UPDATE PRODUTO SET FLAGINATIVO = 'Y'</code> em lotes de 200 <code>CODPROD</code> para todos os itens marcados como <strong>INATIVAR</strong>.</p>
+            </div>
+            <button class="btn-danger" id="btnExportSqlCplus">Baixar .SQL Cplus4</button>
+          </div>
+
+          <div class="export-item">
+            <div>
+              <h3>2. Lista CSV para Inativação — Bling ERP</h3>
+              <p>Arquivo UTF-8 (separado por <code>;</code>) com <code>ID</code>, <code>Código (SKU)</code>, <code>GTIN/EAN</code>, <code>Descrição</code>, <code>Situação = Inativo</code>, <code>Estoque = 0,000</code> e <code>Observação</code>.</p>
+            </div>
+            <button class="btn-primary" id="btnExportCsvBling">Baixar .CSV Bling</button>
+          </div>
+
+          <div class="export-item">
+            <div>
+              <h3>3. Relatório Completo da Auditoria (Todos os 1.587 itens)</h3>
+              <p>Planilha CSV completa com o status atual, data/hora de auditoria e observações de todo o catálogo.</p>
+            </div>
+            <button class="btn-secondary" id="btnExportAllCsv">Baixar Completo .CSV</button>
+          </div>
+
+          <div class="export-item">
+            <div>
+              <h3>4. Lista de Itens Marcados como "REVISAR"</h3>
+              <p>CSV enxuto só com os itens sinalizados para segunda verificação na loja ou ajuste de estoque.</p>
+            </div>
+            <button class="btn-secondary" id="btnExportRevisarCsv">Baixar Revisar .CSV</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST DE FEEDBACK -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <!-- SCRIPTS -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" defer></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
