@@ -21,6 +21,8 @@
   let idxEanNoZero = new Map();
   let idxSku = new Map();
   let idxCodprod = new Map();
+  let idxSec = new Map();
+  let idxSecNoZero = new Map();
 
   let mode = "GRID"; // "GRID" | "FOCUS"
   let focusIndex = 0;
@@ -302,6 +304,8 @@
     idxEanNoZero.clear();
     idxSku.clear();
     idxCodprod.clear();
+    idxSec.clear();
+    idxSecNoZero.clear();
 
     for (const it of allItems) {
       const ean = String(it.ean || "").trim();
@@ -326,31 +330,65 @@
         const cpz = cp.replace(/^0+/, "");
         if (cpz) idxCodprod.set(cpz, it);
       }
+
+      // Indexar codigos secundarios/diversos (codigosdiversos.csv)
+      const secs = it._secundarios || [];
+      for (const [secCode, secOrig] of secs) {
+        const sc = String(secCode || "").trim();
+        if (!sc) continue;
+        const scUp = sc.toUpperCase();
+        if (!idxSec.has(scUp)) idxSec.set(scUp, []);
+        idxSec.get(scUp).push({ item: it, code: sc, label: secOrig });
+
+        const scDigits = sc.replace(/\D/g, "");
+        const scNoZero = scDigits.replace(/^0+/, "");
+        if (scNoZero.length >= 6) {
+          if (!idxSecNoZero.has(scNoZero)) idxSecNoZero.set(scNoZero, []);
+          idxSecNoZero.get(scNoZero).push({ item: it, code: sc, label: secOrig });
+        }
+      }
     }
   }
 
-  function findItemByScannedCode(rawCode) {
+  function lookupScannedMatch(rawCode) {
     const code = String(rawCode || "").trim();
     if (!code) return null;
     const upper = code.toUpperCase();
     const digitsOnly = code.replace(/\D/g, "");
     const noZero = digitsOnly.replace(/^0+/, "");
 
-    // 1. EAN exato
-    if (idxEan.has(code)) return idxEan.get(code)[0];
-    if (digitsOnly && idxEan.has(digitsOnly)) return idxEan.get(digitsOnly)[0];
+    // 1. EAN principal exato
+    if (idxEan.has(code)) return { item: idxEan.get(code)[0], via: null };
+    if (digitsOnly && idxEan.has(digitsOnly)) return { item: idxEan.get(digitsOnly)[0], via: null };
 
-    // 2. EAN tolerando diferenca UPC-A (12 digitos) <-> EAN-13 (0 na frente)
-    if (noZero.length >= 6 && idxEanNoZero.has(noZero)) return idxEanNoZero.get(noZero)[0];
+    // 2. EAN principal tolerando zero a esquerda (UPC-A 12 <-> EAN-13 13)
+    if (noZero.length >= 6 && idxEanNoZero.has(noZero)) return { item: idxEanNoZero.get(noZero)[0], via: null };
 
-    // 3. SKU exato
-    if (idxSku.has(upper)) return idxSku.get(upper)[0];
+    // 3. SKU principal exato
+    if (idxSku.has(upper)) return { item: idxSku.get(upper)[0], via: null };
 
     // 4. CODPROD Cplus4 (exato ou sem zeros)
-    if (idxCodprod.has(code)) return idxCodprod.get(code);
-    if (noZero && idxCodprod.has(noZero)) return idxCodprod.get(noZero);
+    if (idxCodprod.has(code)) return { item: idxCodprod.get(code), via: null };
+    if (noZero && idxCodprod.has(noZero)) return { item: idxCodprod.get(noZero), via: null };
+
+    // 5. Codigos secundarios / diversos (codigosdiversos.csv)
+    if (idxSec.has(upper)) {
+      const hits = idxSec.get(upper);
+      const chosen = hits.find((h) => h.item.status_auditoria === "PENDENTE") || hits[0];
+      return { item: chosen.item, via: { code: chosen.code, label: chosen.label } };
+    }
+    if (noZero.length >= 6 && idxSecNoZero.has(noZero)) {
+      const hits = idxSecNoZero.get(noZero);
+      const chosen = hits.find((h) => h.item.status_auditoria === "PENDENTE") || hits[0];
+      return { item: chosen.item, via: { code: chosen.code, label: chosen.label } };
+    }
 
     return null;
+  }
+
+  function findItemByScannedCode(rawCode) {
+    const m = lookupScannedMatch(rawCode);
+    return m ? m.item : null;
   }
 
   // ==========================================================================
@@ -385,12 +423,19 @@
         from += pageSize;
       }
 
-      allItems = loaded.map((item) => ({
-        ...item,
-        _searchIndex: normalizeText(
-          `${item.sku || ""} ${item.ean || ""} ${item.nome || ""} ${item.codprod_cplus || ""} ${item.fornecedor || ""} ${item.fabricante || ""}`
-        )
-      }));
+      const secDict = window.ADAPTACABOS_SECUNDARIOS || {};
+      allItems = loaded.map((item) => {
+        const cp = String(item.codprod_cplus || "").trim();
+        const secs = secDict[cp] || [];
+        const secFlat = secs.map((pair) => pair[0]).join(" ");
+        return {
+          ...item,
+          _secundarios: secs,
+          _searchIndex: normalizeText(
+            `${item.sku || ""} ${item.ean || ""} ${item.nome || ""} ${item.codprod_cplus || ""} ${item.fornecedor || ""} ${item.fabricante || ""} ${secFlat}`
+          )
+        };
+      });
 
       rebuildBarcodeIndex();
       populateSelectFilters();
@@ -548,7 +593,14 @@
       <div class="id-card-visual">
         <div class="id-card-header">
           <span class="id-card-tag">${escapeHtml(reasonLabel)}</span>
-          <span class="id-card-cplus" data-copy="${escapeHtml(cp)}" title="Copiar CODPROD Cplus4">C+ ${escapeHtml(cp)}</span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            ${
+              (item._secundarios && item._secundarios.length > 0)
+                ? `<span class="code-tag sec-tag" style="padding:1px 6px;font-size:10.5px;" data-show-sec="1" title="${escapeHtml(item._secundarios.map((s) => `${s[1]}: ${s[0]}`).join(" | "))}">+${item._secundarios.length} sec.</span>`
+                : ""
+            }
+            <span class="id-card-cplus" data-copy="${escapeHtml(cp)}" title="Copiar CODPROD Cplus4">C+ ${escapeHtml(cp)}</span>
+          </div>
         </div>
 
         <div class="id-card-codes">
@@ -667,6 +719,13 @@
                 <button type="button" class="code-tag" data-copy="${escapeHtml(item.codprod_cplus || "")}" title="Copiar CODPROD Cplus4">
                   <b>C+</b> ${escapeHtml(item.codprod_cplus || "—")}
                 </button>
+                ${
+                  (item._secundarios && item._secundarios.length > 0)
+                    ? `<button type="button" class="code-tag sec-tag" data-show-sec="1" title="${escapeHtml(item._secundarios.map((s) => `${s[1]}: ${s[0]}`).join(" | "))}">
+                         <b>+${item._secundarios.length}</b> cód. sec.
+                       </button>`
+                    : ""
+                }
               </div>
 
               <div class="meta-grid">
@@ -739,6 +798,15 @@
     // Copiar SKU / EAN / CODPROD ao clicar
     card.querySelectorAll("[data-copy]").forEach((btn) => {
       btn.addEventListener("click", () => copyCode(btn.getAttribute("data-copy")));
+    });
+    card.querySelectorAll("[data-show-sec]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const secs = item._secundarios || [];
+        if (secs.length === 0) return;
+        const resumo = secs.map((s) => `${s[1]}: ${s[0]}`).join(" • ");
+        navigator.clipboard?.writeText(secs[0][0]).catch(() => {});
+        showToast(`Secundários (${secs[0][0]} copiado): ${resumo}`, 4200);
+      });
     });
 
     // Salvar observacao
@@ -1233,7 +1301,9 @@
     lastScanCode = code;
     lastScanAt = now;
 
-    const item = findItemByScannedCode(code);
+    const matchObj = lookupScannedMatch(code);
+    const item = matchObj ? matchObj.item : null;
+    const matchedVia = matchObj ? matchObj.via : null;
 
     if (!item) {
       playBeep("err");
@@ -1286,7 +1356,7 @@
           time: nowTimeStr()
         });
         updateCollectorUIStats();
-        renderCollectorProductCard(item, "AUTO_OK", prevStatus);
+        renderCollectorProductCard(item, "AUTO_OK", prevStatus, matchedVia);
       } catch (err) {
         playBeep("err");
         showToast(`Erro ao gravar ${item.sku}: ${err.message}`, 4000);
@@ -1300,11 +1370,11 @@
         el.btnToggleCamera.textContent = "▶ Retomar";
         el.cameraStatus.textContent = "Pausado — confirme o produto abaixo.";
       }
-      renderCollectorProductCard(item, "CONFERENCIA", prevStatus);
+      renderCollectorProductCard(item, "CONFERENCIA", prevStatus, matchedVia);
     }
   }
 
-  function renderCollectorProductCard(item, modeType, prevStatus) {
+  function renderCollectorProductCard(item, modeType, prevStatus, matchedVia = null) {
     const hasPhoto = Boolean((item.imagem_url || "").trim());
     const isAuto = modeType === "AUTO_OK";
 
@@ -1318,6 +1388,13 @@
         </span>
         <span class="log-code">Est. ERP: ${fmtQty(item.estoque_cplus)} ${escapeHtml(item.unidade || "UN")}</span>
       </div>
+      ${
+        matchedVia
+          ? `<div class="sec-match-banner">
+               <span>🔗 Localizado via ${escapeHtml(matchedVia.label)}: <code>${escapeHtml(matchedVia.code)}</code></span>
+             </div>`
+          : ""
+      }
 
       <div class="res-prod-flex">
         ${
